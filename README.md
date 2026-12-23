@@ -1,13 +1,14 @@
 # y360-tools — Yandex 360 administrator tools
 
 A set of pure Python 3 scripts (standard library only) for managing a
-Yandex 360 organization via REST API (Directory, Mail, Audit) and SCIM.
+Yandex 360 organization via REST API (Directory, Mail, Audit, Sessions,
+Limits, Settings Hub) and SCIM.
 
 ## Contents
 
 | File | Purpose |
 |---|---|
-| `y360_tui.py` | Text-mode console (ANSI terminal): users, departments, groups, mail, audit log |
+| `y360_tui.py` | Text-mode console (ANSI terminal): users, departments, groups, mail, audit log, user sessions, org limits, settings-hub |
 | `y360_gui.py` | The same functionality as a GUI (Tkinter, Windows/Linux/macOS). The API layer is reused from `y360_tui.py` — both files must sit side by side |
 | `y360.env.example` | Configuration template |
 

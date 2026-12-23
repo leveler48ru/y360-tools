@@ -550,7 +550,17 @@ class AuditTab(Tab):
         if service is None:
             sel = self.svc.get()
             service = None if sel == "(all)" else sel
-        params = {"limit": self.lim_var.get().strip() or "50"}
+        # API (r22843914): count + ended_at are mandatory
+        try:
+            cnt = max(1, min(100, int(self.lim_var.get().strip() or "50")))
+        except ValueError:
+            cnt = 50
+        now = time.time()
+        params = {"count": cnt,
+                  "ended_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
+                                            time.gmtime(now)),
+                  "started_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
+                                              time.gmtime(now - 7 * 86400))}
         if service:
             params["service"] = service
         path = "/v1/auditlog/organizations/%s/events?%s" % (
@@ -558,17 +568,19 @@ class AuditTab(Tab):
 
         def done(data, err):
             self.tree.delete(*self.tree.get_children())
-            self.events = rows_of(data, "events", "items") if not err else []
+            raw = rows_of(data, "events", "items") if not err else []
+            self.events = [e.get("event", e) if isinstance(e, dict) else {}
+                           for e in raw]
             for ev in self.events:
                 actor = core.first(ev, "actor.user", "actor.source",
                                    default="?")
                 target = core.first(ev, "target.user", "target.group",
                                     "target.domain", default="")
                 self.tree.insert("", "end", values=(
-                    str(core.first(ev, "timestamp", default=""))[:19],
+                    str(core.first(ev, "occurred_at", "timestamp", default=""))[:19],
                     core.first(ev, "service", default=""),
                     str(actor)[:24],
-                    (str(core.first(ev, "action", default="")) + " "
+                    (str(core.first(ev, "type", "action", default="")) + " "
                      + str(target))[:110]))
             self.app.status("audit: %d events (service=%s)"
                             % (len(self.events), service or "all"))
@@ -583,8 +595,14 @@ class AuditTab(Tab):
                 messagebox.showinfo("Event", jdump(self.events[idx]))
 
     def stats(self):
-        self.app.call("v2", "GET",
-                      "/v1/directory/organizations/%s/statistics" % core.org(),
+        # API requires dates strictly in the past
+        now = time.time()
+        path = ("/v1/directory/organizations/%s/statistics?start_date=%s"
+                "&end_date=%s" % (
+                    core.org(),
+                    time.strftime("%Y-%m-%d", time.gmtime(now - 8 * 86400)),
+                    time.strftime("%Y-%m-%d", time.gmtime(now - 86400))))
+        self.app.call("v2", "GET", path,
                       done=lambda d, e: messagebox.showinfo(
                           "Statistics", jdump(d) if not e else "ERROR: %s" % e),
                       what="organization statistics")

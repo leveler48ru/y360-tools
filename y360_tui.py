@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APP = "y360-tui 1.0 (15.11.2026)"
+APP = "y360-tui 1.1 (23.12.2026)"
 REQUIRED = ["Y360_ORG_ID", "Y360_OAUTH_TOKEN", "Y360_SCIM_TOKEN",
             "Y360_SCIM_DOMAIN_ID"]
 OPTIONAL = ["Y360_V1_TOKEN", "Y360_V2_TOKEN", "Y360_TIMEOUT"]
@@ -229,6 +229,20 @@ MOCK_AUDIT = [
 ]
 MOCK_SETTINGS = {"mail-settings": {"domain": "romashka.ru",
                                    "antispam_level": "basic"}}
+MOCK_SESSIONS = [
+    {"id": "sess-7001", "userId": 101, "client": "webmail", "ip": "192.168.1.11",
+     "createdAt": "2026-12-20T08:11:00Z", "lastActiveAt": "2026-12-23T09:02:00Z"},
+    {"id": "sess-7002", "userId": 101, "client": "desktop", "ip": "10.0.0.5",
+     "createdAt": "2026-12-01T15:40:00Z", "lastActiveAt": "2026-12-19T17:25:00Z"},
+]
+MOCK_LIMITS = [{"limit": "users", "limitValue": 100, "consumed": 4},
+               {"limit": "aliases", "limitValue": 500, "consumed": 1}]
+MOCK_POLICY_TYPES = [{"policyType": "mail_antispam"}, {"policyType": "security"}]
+MOCK_POLICIES = [{"id": "pol-1", "name": "default-strict", "policyType": "mail_antispam"}]
+MOCK_HUB_SETTINGS = [{"slug": "mail.attachments.blocked_extensions",
+                      "settingType": "string_list"},
+                     {"slug": "security.sessions.max_age_days",
+                      "settingType": "integer"}]
 
 
 def mock_response(kind, method, path, body):
@@ -260,9 +274,36 @@ def mock_response(kind, method, path, body):
     if "/events" in p:
         return {"events": MOCK_AUDIT}
     if "statistics" in p:
-        return {"userCounter": len(MOCK_USERS), "mailAliasCounter": sum(len(v) for v in MOCK_ALIASES.values())}
+        if "users/statistics" in p:
+            return {"userCounter": len(MOCK_USERS),
+                    "mailAliasCounter": sum(len(v) for v in MOCK_ALIASES.values())}
+        return {"data": [{"date": "2026-12-20", "users_count": len(MOCK_USERS),
+                         "active_users_count": len(MOCK_USERS) - 1,
+                         "blocked_users_count": 0, "administrators_count": 1}]}
     if "mail-settings" in p:
         return MOCK_SETTINGS if method == "GET" else {"ok": True, "echo": body}
+    if "/sessions/revoke-all" in p:
+        return {"ok": True, "revoked": len(MOCK_SESSIONS)}
+    if "/sessions" in p:
+        return {"items": MOCK_SESSIONS}
+    if "/limits" in p:
+        if "/consumption" in p:
+            lim = p.split("/limits/")[1].split("/")[0]
+            row = next((l for l in MOCK_LIMITS if l["limit"] == lim), None)
+            if row is None:
+                raise ApiError("mock 404 limit=%s" % lim)
+            return dict(row)
+        return {"items": MOCK_LIMITS}
+    if "/settings-hub" in p:
+        if "/policy-types" in p:
+            return {"items": MOCK_POLICY_TYPES}
+        if "/policies" in p:
+            return {"items": MOCK_POLICIES}
+        if "/values" in p:
+            return {"values": [{"value": [".exe", ".scr"]}]}
+        if p.rstrip("/").endswith("/settings"):
+            return {"items": MOCK_HUB_SETTINGS}
+        return {"ok": True, "path": p}
     if "/users" in p and "statistics" not in p:
         if method != "GET":
             return {"ok": True, "method": method, "path": p, "echo": body}
@@ -436,7 +477,9 @@ def org_summary():
     except ApiError as err:
         lines.append("error: %s" % err)
     try:
-        st = get("v2", "/v1/directory/organizations/%s/statistics" % org())
+        st = get("v2", "/v1/directory/organizations/%s/statistics?start_date=%s&end_date=%s"
+                 % (org(), time.strftime("%Y-%m-%d", time.gmtime(time.time() - 5 * 86400)),
+                    time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))))
         lines.append("")
         lines.append("Statistics: " + json.dumps(st, ensure_ascii=False)[:400])
     except ApiError:
@@ -769,7 +812,12 @@ def menu_audit():
 
 
 def audit_events(service=None):
-    params = {"limit": 50}
+    # r22843914: mandatory count + ended_at; 7-day window
+    now = time.gmtime()
+    ended = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", now)
+    started = time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
+                            time.gmtime(time.time() - 7 * 86400))
+    params = {"count": 100, "ended_at": ended, "started_at": started}
     if service:
         params["service"] = service
     try:
@@ -778,23 +826,132 @@ def audit_events(service=None):
     except ApiError as err:
         return show_paged("audit", ["error: %s" % err])
     rows = items_of(data, "events", "items")
-    lines = ["events: %d (service=%s)" % (len(rows), service or "all")]
-    for e in rows:
-        actor = first(e, "actor.user", "actor.source", default="?")
-        target = first(e, "target.user", "target.group", "target.domain", default="")
-        lines.append("%s %-16s %-18s %s" % (cell(e, "timestamp")[:19],
-                                            cell(e, "service")[:16],
-                                            str(actor)[:18],
-                                            (cell(e, "action") + " " + target)[:60]))
+    lines = ["events: %d (7 days, service=%s)" % (len(rows), service or "all")]
+    for e0 in rows:
+        e = e0.get("event", e0) if isinstance(e0, dict) else {}
+        lines.append("%s %-14s %-28s uid=%s" % (
+            cell(e, "occurred_at", "timestamp")[:19],
+            cell(e, "service")[:14],
+            cell(e, "type", "action")[:28],
+            str(e.get("uid", "-"))[-7:]))
     show_paged("audit events", lines)
 
 
 def org_stats_view():
+    # API requires dates in the past ("cannot retrieve data for today")
+    end = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 8 * 86400))
     try:
-        data = get("v2", "/v1/directory/organizations/%s/statistics" % org())
-        show_paged("statistics", kv_lines(data or {}, 40))
+        data = get("v2", "/v1/directory/organizations/%s/statistics?%s"
+                   % (org(), urllib.parse.urlencode(
+                       {"start_date": start, "end_date": end})))
+        rows = items_of(data, "data", "items") or []
+        lines = ["statistics %s..%s: %d days" % (start, end, len(rows))]
+        for r in rows:
+            lines.append("%s users=%s active=%s blocked=%s admins=%s"
+                         % (cell(r, "date")[:10], cell(r, "users_count"),
+                            cell(r, "active_users_count"),
+                            cell(r, "blocked_users_count"),
+                            cell(r, "administrators_count")))
+        show_paged("statistics", lines)
     except ApiError as err:
         show_paged("statistics", ["error: %s" % err])
+
+
+# ---------------------------------------------------------------- 6. Sessions, quotas, settings-hub
+def user_sessions():
+    uid = ask_line("user_id:")
+    if not uid or not uid.isdigit():
+        return
+    try:
+        data = get("v2", "/v1/directory/organizations/%s/users/%s/sessions"
+                   % (org(), uid))
+    except ApiError as err:
+        return show_paged("sessions", ["error: %s" % err])
+    rows = items_of(data, "sessions", "items")
+    lines = ["active sessions of %s: %d" % (uid, len(rows))]
+    for s in rows:
+        lines.append("%s  %-12s %-16s last=%s" % (
+            cell(s, "id")[:14], cell(s, "client", "type")[:12],
+            cell(s, "ip")[:16], cell(s, "lastActiveAt", "last_active_at")[:19]))
+    show_paged("sessions", lines)
+
+
+def revoke_all_sessions():
+    desc = "POST revoke-all sessions for ORG %s (kills every user session!)" % org()
+
+    def _do():
+        out = api("v2", "POST",
+                  "/v1/directory/organizations/%s/sessions/revoke-all" % org(), {})
+        show_paged("revoke-all", [json.dumps(out, ensure_ascii=False)[:400]])
+
+    res = write_guard(desc, _do)
+    if res:
+        show_paged("revoke-all", [res])
+
+
+def org_limits():
+    try:
+        data = get("v2", "/v1/directory/organizations/%s/limits" % org())
+    except ApiError as err:
+        return show_paged("limits", ["error: %s" % err])
+    rows = items_of(data, "limits", "items")
+    lines = ["limits: %d" % len(rows)]
+    for l in rows:
+        lines.append("%-22s %s/%s" % (cell(l, "limit", "name")[:22],
+                                      cell(l, "consumed", "consumption"),
+                                      cell(l, "limitValue", "limit_value", "max")))
+    try:
+        det = get("v2", "/v1/directory/organizations/%s/limits" % org())
+        for l in (items_of(det, "limits", "items") or [])[:1]:
+            name = first(l, "limit", "name", default="users")
+            cons = get("v2", "/v1/directory/organizations/%s/limits/%s/consumption"
+                       % (org(), name))
+            lines += ["", "consumption(%s): " % name
+                      + json.dumps(cons, ensure_ascii=False)[:300]]
+    except ApiError:
+        pass
+    show_paged("limits", lines)
+
+
+def hub_policies():
+    for title, path, key in (
+            ("policy-types", "/policy-types", "policyTypes"),
+            ("policies", "/policies", "policies"),
+            ("settings catalog", "/settings", "settings")):
+        try:
+            data = get("v2", "/v1/settings-hub/organizations/%s%s" % (org(), path))
+            rows = items_of(data, key, "items")
+            show_paged(title, ["%s: %d" % (title, len(rows))]
+                       + [json.dumps(r, ensure_ascii=False)[:160] for r in rows[:100]])
+        except ApiError as err:
+            show_paged(title, ["error: %s" % err])
+
+
+def hub_setting_values():
+    slug = ask_line("setting_slug (from catalog, e.g. mail.attachments…):")
+    if not slug:
+        return
+    try:
+        data = get("v2", "/v1/settings-hub/organizations/%s/settings/%s/values"
+                   % (org(), urllib.parse.quote(slug, safe="")))
+        show_paged("values " + slug[:30],
+                   json.dumps(data, ensure_ascii=False, indent=1).splitlines())
+    except ApiError as err:
+        show_paged("values", ["error: %s" % err])
+
+
+def menu_org():
+    while True:
+        act = menu("6. Sessions, quotas, settings-hub",
+                   [("user sessions (read)", user_sessions),
+                    ("REVOKE ALL org sessions", revoke_all_sessions),
+                    ("organization limits + consumption", org_limits),
+                    ("settings-hub: types/policies/catalog", hub_policies),
+                    ("settings-hub: values of one setting", hub_setting_values)],
+                   "endpoints r22843914 (23.12.2026)")
+        if act is None:
+            return
 
 
 # ---------------------------------------------------------------- 5. Utilities / diagnostics
@@ -929,7 +1086,8 @@ def main():
                     ("4. Audit log and statistics", menu_audit),
                     ("5. Utilities and diagnostics", menu_util),
                     ("6. Organization overview", lambda: show_paged(
-                        "overview", org_summary()))],
+                        "overview", org_summary())),
+                    ("7. Sessions, quotas, settings-hub", menu_org)],
                    "read-only" if not WRITE else "WRITE")
         if act is None:
             break
@@ -951,6 +1109,15 @@ def selftest_lines():
         guard = write_guard("read-only selftest", lambda: None)
         out.append("read-only guard: %s" % ("OK" if "read-only" in guard else "FAIL"))
         out.append("mask: %s" % mask("y0_" + "x" * 40 + "abc"))
+        sess = items_of(get("v2", "/v1/directory/organizations/X/users/101/sessions"),
+                        "sessions", "items")
+        out.append("mock sessions: %d" % len(sess))
+        lim = items_of(get("v2", "/v1/directory/organizations/X/limits"),
+                       "limits", "items")
+        out.append("mock limits: %d" % len(lim))
+        hub = items_of(get("v2", "/v1/settings-hub/organizations/X/policies"),
+                       "policies", "items")
+        out.append("mock hub policies: %d" % len(hub))
         out.append("patch schema: %s" % PATCH_SCHEMA)
         out.append("selftest: %d lines, no errors" % len(out))
     except Exception as exc:
