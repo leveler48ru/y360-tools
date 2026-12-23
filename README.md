@@ -6,6 +6,8 @@ Limits, Settings Hub) and SCIM.
 
 ## Contents
 
+Changelog: see [CHANGELOG.md](CHANGELOG.md).
+
 | File | Purpose |
 |---|---|
 | `y360_tui.py` | Text-mode console (ANSI terminal): users, departments, groups, mail, audit log, user sessions, org limits, settings-hub |

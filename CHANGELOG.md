@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to y360-tools. Versions are stamped in `APP`
+(`y360_tui.py`).
+
+## [1.1] - 2026-12-23
+
+Verified against API docs revision r22843914 (Yandex 360).
+
+### Fixed
+- **Audit log was broken since November**: the API requires `count`
+  (1-100, not `limit`) and `ended_at` (ISO 8601 with offset) as
+  mandatory query parameters. `audit_events` and the GUI audit tab now
+  send both, default to a 7-day window, and render the actual response
+  shape (`items[].event` with `occurred_at`/`type`/`uid`).
+- **Organization statistics was broken**: `start_date`/`end_date` are
+  required and must be strictly in the past ("cannot retrieve data for
+  today"). TUI and GUI now request a past-dated window automatically.
+- Doc index refresh: `settings-hub`, `limits` and `sessions` endpoints
+  existed in the API before but were missing from our pinned index
+  snapshot; the index has been regenerated (docs content unchanged).
+
+### Added
+- **Section 6 "Sessions, quotas, settings-hub"** in the TUI (mirrored
+  where applicable in the GUI):
+  - list active sessions of a user
+    (`GET /v1/directory/organizations/{org}/users/{uid}/sessions`);
+  - revoke all organization sessions
+    (`POST .../sessions/revoke-all`) - guarded by `write_guard`, needs
+    `--write`;
+  - organization limits and per-limit consumption
+    (`GET .../limits`, `GET .../limits/{limit}/consumption`);
+  - settings-hub browser: policy types, policies, settings catalog,
+    values of a single setting (14 read endpoints under
+    `/v1/settings-hub/organizations/{org}/...`).
+- Mock fixtures for all new endpoints; `--selftest` extended (9 checks).
+
+### Known limitations
+- The bundled OAuth app token is not granted the `ya360_security:domain_*`
+  and settings-hub scopes yet, so section 6 returns HTTP 403 until the
+  application token is reissued with those scopes (endpoint shapes are
+  built from the specification, not from live responses).
+
+## [1.0] - 2026-11-15
+
+- Initial release: ANSI TUI console (users, aliases, departments,
+  groups, offices/rooms, mail domains/DKIM/DNS, routing, audit log,
+  statistics, raw probe, call log, host check), Tkinter GUI on top of
+  the same API layer, mock mode and selftests.
