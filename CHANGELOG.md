@@ -3,6 +3,38 @@
 All notable changes to y360-tools. Versions are stamped in `APP`
 (`y360_tui.py`).
 
+## [1.2] - 2026-12-23
+
+### Added
+- **Account merge wizard (SCIM steps 0-7) restored** in both interfaces:
+  - TUI: section 2 "Account merge (wizard 0-7)" (`menu_merge`) - asks
+    old/new login and optional display_name, runs read-only pre-checks
+    (find the old account and a duplicate in SCIM, detect the address
+    collision in the catalog, scan foreign accounts holding the new
+    address in their `emails`), then prints the ordered plan. With
+    `--write` each step is applied one by one behind `write_guard`
+    confirmation: DELETE duplicate -> clean stray emails -> replace
+    `userName` -> replace `emails` -> v1 `nickname` PATCH -> v2
+    `default_email`/`display_name` PATCH -> POST alias.
+  - GUI: "Merge accounts" tab (`MergeTab`) - same checks via
+    "Build plan", the step list on the left, results on the right,
+    "Run selected step" only in Write mode.
+  - Manual steps (stop/enable the SCIM sync connector, post-merge AD
+    attribute update) are printed as reminders, never automated.
+- `--selftest` now also exercises `merge_plan` (4 merge checks).
+
+### Fixed
+- Mock user fixtures: `emails` are now SCIM-shaped objects
+  (`{"value": ..., "primary": true}`) instead of bare strings - the
+  SCIM list view and the merge wizard no longer crash in `--mock`.
+- Mock v1 `/users` honors the `?email=` filter like the real directory
+  API (needed for the merge collision check).
+
+### Notes
+- TUI top-level sections renumbered 1-8 (merge inserted as 2).
+- Domain change is out of scope: the wizard refuses old/new logins on
+  different domains (that is a cross-organization migration).
+
 ## [1.1] - 2026-12-23
 
 Verified against API docs revision r22843914 (Yandex 360).

@@ -10,7 +10,7 @@ Changelog: see [CHANGELOG.md](CHANGELOG.md).
 
 | File | Purpose |
 |---|---|
-| `y360_tui.py` | Text-mode console (ANSI terminal): users, departments, groups, mail, audit log, user sessions, org limits, settings-hub |
+| `y360_tui.py` | Text-mode console (ANSI terminal): users, account merge wizard (SCIM steps 0-7), departments, groups, mail, audit log, user sessions, org limits, settings-hub |
 | `y360_gui.py` | The same functionality as a GUI (Tkinter, Windows/Linux/macOS). The API layer is reused from `y360_tui.py` — both files must sit side by side |
 | `y360.env.example` | Configuration template |
 

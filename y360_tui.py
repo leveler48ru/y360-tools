@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APP = "y360-tui 1.1 (23.12.2026)"
+APP = "y360-tui 1.2 (23.12.2026)"
 REQUIRED = ["Y360_ORG_ID", "Y360_OAUTH_TOKEN", "Y360_SCIM_TOKEN",
             "Y360_SCIM_DOMAIN_ID"]
 OPTIONAL = ["Y360_V1_TOKEN", "Y360_V2_TOKEN", "Y360_TIMEOUT"]
@@ -206,7 +206,7 @@ MOCK_USERS = [
     {"id": 101, "userName": "starygin-gs@romashka.ru", "name": {"last": "Starygin", "first": "Gleb"}, "displayName": "Starygin Gleb", "defaultEmail": "starygin-gs@romashka.ru", "nickname": "starygin-gs", "departmentId": 10},
     {"id": 102, "userName": "molotova-vi@romashka.ru", "name": {"last": "Molotova", "first": "Vera"}, "displayName": "Molotova Vera", "defaultEmail": "molotova-vi@romashka.ru", "nickname": "molotova-vi", "departmentId": 10},
     {"id": 103, "userName": "sokolov-ai@romashka.ru", "name": {"last": "Sokolov", "first": "Artem"}, "displayName": "Sokolov Artem", "defaultEmail": "sokolov-ai@romashka.ru", "nickname": "sokolov-ai", "departmentId": 11},
-    {"id": 104, "userName": "petrovaim@romashka.ru", "name": {"last": "Petrova", "first": "Irina"}, "displayName": "Petrova Irina", "defaultEmail": "petrovaim@romashka.ru", "nickname": "petrovaim", "departmentId": 11, "emails": ["petrovaim@romashka.ru", "ivanovaim@romashka.ru"]},
+    {"id": 104, "userName": "petrovaim@romashka.ru", "name": {"last": "Petrova", "first": "Irina"}, "displayName": "Petrova Irina", "defaultEmail": "petrovaim@romashka.ru", "nickname": "petrovaim", "departmentId": 11, "emails": [{"value": "petrovaim@romashka.ru", "primary": True}, {"value": "ivanovaim@romashka.ru"}]},
     {"id": 105, "userName": "gasanov-tr@romashka.ru", "name": {"last": "Gasanov", "first": "Timur"}, "displayName": "Gasanov Timur", "defaultEmail": "gasanov-tr@romashka.ru", "nickname": "gasanov-tr", "departmentId": 11},
     {"id": 106, "userName": "sinitsyn-ps@romashka.ru", "name": {"last": "Sinitsyn", "first": "Pavel"}, "displayName": "Sinitsyn Pavel", "defaultEmail": "sinitsyn-ps@romashka.ru", "nickname": "sinitsyn-ps", "departmentId": 12},
     {"id": 107, "userName": "dorohina-ol@romashka.ru", "name": {"last": "Dorokhina", "first": "Oksana"}, "displayName": "Dorokhina Oksana", "defaultEmail": "dorohina-ol@romashka.ru", "nickname": "dorohina-ol", "departmentId": 12},
@@ -314,8 +314,18 @@ def mock_response(kind, method, path, body):
     if "/users" in p and "statistics" not in p:
         if method != "GET":
             return {"ok": True, "method": method, "path": p, "echo": body}
+        # honor ?email= filter like the real v1 directory API
+        q = urllib.parse.parse_qs(path.split("?")[1]) if "?" in path else {}
+        want_email = (q.get("email") or [""])[0].lower()
         last = p.rstrip("/").split("/")[-1]
         if last == "users":
+            if want_email:
+                hits = [u for u in MOCK_USERS
+                        if want_email in [e.get("value", "").lower() if isinstance(e, dict)
+                                          else e.lower() for e in u.get("emails", [])]
+                        or u.get("userName", "").lower() == want_email
+                        or (u.get("defaultEmail") or "").lower() == want_email]
+                return {"users": hits}
             return {"users": list(MOCK_USERS)}
         for u in MOCK_USERS:
             if str(u["id"]) == last:
@@ -624,7 +634,25 @@ def scim_by_id():
         show_paged("SCIM %s" % uid, ["error: %s" % err])
 
 
-# ----------------------------- internal: write wrapper (write_guard)
+# ---------------------------------------------------------------- 2. Account merge (wizard 0-7)
+def patch_ops(ops):
+    return {"schemas": [PATCH_SCHEMA], "Operations": ops}
+
+
+def scim_find_user(username):
+    data = get("scim", "/v2/Users?startIndex=1&count=100")
+    for user in items_of(data, "Resources"):
+        if (user.get("userName") or "").lower() == username.lower():
+            return user
+    return None
+
+
+def catalog_find_email(email):
+    data = get("v1", "/directory/v1/org/%s/users?email=%s"
+               % (org(), urllib.parse.quote(email)))
+    return items_of(data, "users", "items")
+
+
 def write_guard(desc, fn, skip_dry=False):
     """Single write entry point: without --write only a preview is shown."""
     if not WRITE:
@@ -639,10 +667,141 @@ def write_guard(desc, fn, skip_dry=False):
         return "[ERROR] %s: %s" % (desc, str(err)[:200])
 
 
-# ---------------------------------------------------------------- 2. Departments and groups
+def menu_merge():
+    old = ask_line("old login (e.g. dorohina-ol@romashka.ru):")
+    if not old:
+        return
+    new = ask_line("new login (e.g. sokolova-ai@romashka.ru):")
+    if not new:
+        return
+    old, new = old.lower().strip(), new.lower().strip()
+    display = ask_line("new display_name (Enter = keep):")
+    if old.split("@")[-1] != new.split("@")[-1]:
+        return show_paged("merge", ["different domains - another scenario;",
+                                    "here only the local part of the address "
+                                    "can be changed"])
+    lines = ["MODE: %s" % ("LIVE (--write)" if WRITE
+                           else "PREVIEW (read-only)"), ""]
+    lines += merge_plan(old, new, display)
+    show_paged("merge %s -> %s" % (old, new), lines)
+
+
+def merge_plan(old, new, display=None):
+    """Dry-run analysis + (in --write mode) step-by-step execution 0-7.
+    Order is critical: see skill yandex360-api."""
+    old_nick, new_nick = old.split("@")[0], new.split("@")[0]
+    out = []
+    u_old = u_dup = None
+    try:
+        u_old = scim_find_user(old)
+        u_dup = scim_find_user(new)
+    except ApiError as err:
+        return ["SCIM unavailable: %s" % err,
+                "check Y360_SCIM_TOKEN / Y360_SCIM_DOMAIN_ID"]
+    if not u_old:
+        return ["SCIM: account %s not found - check the login, stop" % old]
+    out.append("old account found: uid=%s" % u_old["id"])
+    out.append("duplicate %s: %s" % (new, "uid=%s" % u_dup["id"] if u_dup
+                                     else "none - plain rename"))
+    out.append("")
+    out.append("0. MAKE SURE the SCIM sync service is STOPPED (in admin UI).")
+    out.append("   Otherwise the connector moves back to the old address.")
+    if u_dup:
+        clash = []
+        try:
+            clash = catalog_find_email(new)
+        except ApiError:
+            pass
+        if clash:
+            out.append("   !! %s is already assigned to id=%s in catalog: if "
+                       "there is mail there -" % (new, [first(c, "id", "userId")
+                                                        for c in clash]))
+            out.append("   !! mail cannot be \"merged\": copy via IMAP or keep "
+                       "it as a shared mailbox")
+        out.append("1. DELETE duplicate SCIM uid=%s - BEFORE renaming" % u_dup["id"])
+    else:
+        out.append("1. (no duplicate - step skipped)")
+    out.append("2. check that %s is not hanging as an emails entry on other "
+               "accounts" % new)
+    out.append("3. SCIM replace userName uid=%s: %s -> %s"
+               % (u_old["id"], old, new))
+    out.append("4. SCIM replace emails array: %s -> %s" % (old, new))
+    out.append("5. catalog v1 PATCH nickname=%s (deprecated api360: the nick "
+               "lives only there)" % new_nick)
+    out.append("6. catalog v2 PATCH default_email=%s%s"
+               % (new, (", display_name=%s" % display) if display else ""))
+    out.append("7. POST alias %s (cloud-api /v1/api360/.../aliases)" % old_nick)
+    out.append("8. enable SCIM sync; audit log service=Synchronization: the "
+               "connector should")
+    out.append("   match by mail on uid=%s, not create a new user" % u_old["id"])
+    out.append("")
+    out.append("After a live run: update CN, displayName, mail, "
+               "userPrincipalName in AD")
+    out.append("(the sync key is the mail address).")
+    if WRITE:
+        out.append("")
+        out.append("--- applying ---")
+        if u_dup:
+            out.append(write_guard("DELETE duplicate SCIM uid=%s" % u_dup["id"],
+                                   lambda: api("scim", "DELETE",
+                                               "/v2/Users/%s" % u_dup["id"],
+                                               allow=(200, 204, 404))))
+            time.sleep(0 if MOCK else 2)
+        stray_data = get("scim", "/v2/Users?startIndex=1&count=100")
+        for user in items_of(stray_data, "Resources"):
+            if user["id"] == u_old["id"]:
+                continue
+            if any((e.get("value") or "").lower() == new
+                   for e in user.get("emails", [])):
+                keep = [e for e in user["emails"]
+                        if (e.get("value") or "").lower() != new]
+                out.append(write_guard("clean emails of foreign uid=%s"
+                                       % user["id"],
+                                       lambda u=user["id"], k=keep: api(
+                                           "scim", "PATCH", "/v2/Users/%s" % u,
+                                           patch_ops([{"op": "replace",
+                                                       "path": "emails",
+                                                       "value": k}]))))
+        out.append(write_guard("replace userName", lambda: api(
+            "scim", "PATCH", "/v2/Users/%s" % u_old["id"],
+            patch_ops([{"op": "replace", "path": "userName",
+                        "value": new}]))))
+
+        def fix_emails():
+            me = get("scim", "/v2/Users/%s" % u_old["id"]) or {}
+            emails = [dict(e) for e in me.get("emails", [])]
+            for entry in emails:
+                if (entry.get("value") or "").lower() == old:
+                    entry["value"], entry["primary"] = new, True
+            return api("scim", "PATCH", "/v2/Users/%s" % u_old["id"],
+                       patch_ops([{"op": "replace", "path": "emails",
+                                   "value": emails}]))
+        out.append(write_guard("SCIM emails replace", fix_emails))
+        out.append(write_guard("v1 nickname", lambda: api(
+            "v1", "PATCH",
+            "/directory/v1/org/%s/users/%s" % (org(), u_old["id"]),
+            {"nickname": new_nick})))
+        body = {"default_email": new}
+        if display:
+            body["display_name"] = display
+        out.append(write_guard("v2 default_email/display_name", lambda: api(
+            "v2", "PATCH",
+            "/v1/directory/organizations/%s/users/%s" % (org(), u_old["id"]),
+            body)))
+        out.append(write_guard("POST alias %s" % old_nick, lambda: api(
+            "v2", "POST",
+            "/v1/api360/directory/org/%s/users/%s/aliases"
+            % (org(), u_old["id"]), {"alias": old_nick})))
+    else:
+        out.append("(to apply steps 1-7 run with --write - each step asks "
+                   "for confirmation)")
+    return out
+
+
+# ---------------------------------------------------------------- 3. Departments and groups
 def menu_dirs():
     while True:
-        act = menu("2. Departments and groups",
+        act = menu("3. Departments and groups",
                    [("departments (v2)", lambda: simple_list("v2",
                         "/v1/directory/organizations/%s/departments" % org(),
                         "departments", ("id", "name", "headId"))),
@@ -696,10 +855,10 @@ def group_members():
     show_paged("group %s" % gid, lines)
 
 
-# ---------------------------------------------------------------- 3. Mail and domains
+# ---------------------------------------------------------------- 4. Mail and domains
 def menu_mail():
     while True:
-        act = menu("3. Mail and domains",
+        act = menu("4. Mail and domains",
                    [("organization domains (v1)", lambda: simple_list("v1",
                         "/directory/v1/org/%s/domains" % org(),
                         "domains", ("id", "verified", "status"))),
@@ -805,10 +964,10 @@ def aliases_menu():
 
 
 
-# ---------------------------------------------------------------- 4. Audit and statistics
+# ---------------------------------------------------------------- 5. Audit and statistics
 def menu_audit():
     while True:
-        act = menu("4. Audit and statistics",
+        act = menu("5. Audit and statistics",
                    [("event feed (v2 auditlog)", audit_events),
                     ("filter: Synchronization only", lambda: audit_events("Synchronization")),
                     ("filter: Directory", lambda: audit_events("Directory")),
@@ -865,7 +1024,7 @@ def org_stats_view():
         show_paged("statistics", ["error: %s" % err])
 
 
-# ---------------------------------------------------------------- 6. Sessions, quotas, settings-hub
+# ---------------------------------------------------------------- 8. Sessions, quotas, settings-hub
 def user_sessions():
     uid = ask_line("user_id:")
     if not uid or not uid.isdigit():
@@ -950,7 +1109,7 @@ def hub_setting_values():
 
 def menu_org():
     while True:
-        act = menu("6. Sessions, quotas, settings-hub",
+        act = menu("8. Sessions, quotas, settings-hub",
                    [("user sessions (read)", user_sessions),
                     ("REVOKE ALL org sessions", revoke_all_sessions),
                     ("organization limits + consumption", org_limits),
@@ -961,10 +1120,10 @@ def menu_org():
             return
 
 
-# ---------------------------------------------------------------- 5. Utilities / diagnostics
+# ---------------------------------------------------------------- 6. Utilities and diagnostics
 def menu_util():
     while True:
-        act = menu("5. Utilities and diagnostics",
+        act = menu("6. Utilities and diagnostics",
                    [("configuration (tokens masked)", show_config),
                     ("raw GET by path from docs", raw_probe),
                     ("recent calls (session log)", call_log),
@@ -1088,13 +1247,14 @@ def main():
         act = menu("Yandex 360 — %s%s" % ("MOCK" if MOCK else "ORG %s" % org(),
                                           " | WRITE" if WRITE else ""),
                    [("1. Users and aliases", menu_users),
-                    ("2. Departments, groups, offices, rooms", menu_dirs),
-                    ("3. Mail, domains, DKIM, DNS", menu_mail),
-                    ("4. Audit log and statistics", menu_audit),
-                    ("5. Utilities and diagnostics", menu_util),
-                    ("6. Organization overview", lambda: show_paged(
+                    ("2. Account merge (wizard 0-7)", menu_merge),
+                    ("3. Departments, groups, offices, rooms", menu_dirs),
+                    ("4. Mail, domains, DKIM, DNS", menu_mail),
+                    ("5. Audit log and statistics", menu_audit),
+                    ("6. Utilities and diagnostics", menu_util),
+                    ("7. Organization overview", lambda: show_paged(
                         "overview", org_summary())),
-                    ("7. Sessions, quotas, settings-hub", menu_org)],
+                    ("8. Sessions, quotas, settings-hub", menu_org)],
                    "read-only" if not WRITE else "WRITE")
         if act is None:
             break
@@ -1113,6 +1273,14 @@ def selftest_lines():
         out.append("mock v2 card: ok")
         al = get("v2", "/v1/api360/directory/org/X/users/104/aliases")
         out.append("mock aliases: %s" % items_of(al, "aliases"))
+        plan = merge_plan("dorohina-ol@romashka.ru", "sokolov-ai@romashka.ru")
+        joined = "\n".join(str(x) for x in plan)
+        checks = [("step 0 stop SCIM", "STOPPED" in joined),
+                  ("step nickname v1", "nickname=" in joined),
+                  ("step alias", "alias" in joined.lower()),
+                  ("read-only guard", "read-only" in joined or "--write" in joined)]
+        for name, ok in checks:
+            out.append("merge %s: %s" % (name, "OK" if ok else "FAIL"))
         guard = write_guard("read-only selftest", lambda: None)
         out.append("read-only guard: %s" % ("OK" if "read-only" in guard else "FAIL"))
         out.append("mask: %s" % mask("y0_" + "x" * 40 + "abc"))

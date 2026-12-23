@@ -64,12 +64,14 @@ class App:
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True, padx=6, pady=(6, 0))
         self.tab_users = UsersTab(self)
+        self.tab_merge = MergeTab(self)
         self.tab_dirs = DirsTab(self)
         self.tab_mail = MailTab(self)
         self.tab_audit = AuditTab(self)
         self.tab_util = UtilTab(self)
         self.build_menu()
         for tab, title in ((self.tab_users, "Users"),
+                           (self.tab_merge, "Merge accounts"),
                            (self.tab_dirs, "Departments and groups"),
                            (self.tab_mail, "Mail and domains"),
                            (self.tab_audit, "Audit"),
@@ -348,6 +350,214 @@ class UsersTab(Tab):
             "/v1/directory/organizations/%s/users/statistics" % core.org(),
             done=lambda d, e: self.put(self.out, d, e),
             what="user statistics")
+
+
+# ================================================================ MERGE
+class MergeTab(Tab):
+    """Account merge wizard (SCIM steps 0-7), order-critical."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        top = ttk.LabelFrame(self, text="Merge account (rename without "
+                                        "losing mail/files)")
+        top.pack(fill="x", padx=6, pady=6)
+        grid = ttk.Frame(top)
+        grid.pack(fill="x", padx=6, pady=4)
+        self.old_var = tk.StringVar()
+        self.new_var = tk.StringVar()
+        self.disp_var = tk.StringVar()
+        for row, (label, var, hint) in enumerate((
+                ("old login:", self.old_var, "dorohina-ol@romashka.ru"),
+                ("new login:", self.new_var, "sokolov-ai@romashka.ru"),
+                ("display_name:", self.disp_var, "optional"))):
+            ttk.Label(grid, text=label).grid(row=row, column=0, sticky="e",
+                                             padx=(0, 4), pady=2)
+            ent = ttk.Entry(grid, textvariable=var, width=36)
+            ent.grid(row=row, column=1, sticky="w", pady=2)
+            ttk.Label(grid, text="  e.g. %s" % hint, foreground="#777"
+                      ).grid(row=row, column=2, sticky="w")
+        btns = ttk.Frame(top)
+        btns.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(btns, text="1. Build plan", command=self.plan
+                   ).pack(side="left")
+        ttk.Button(btns, text="2. Run selected step",
+                   command=self.run_step).pack(side="left", padx=8)
+        ttk.Label(btns, foreground="#777",
+                  text="steps run strictly one by one, each with "
+                       "confirmation; requires Write mode"
+                  ).pack(side="left")
+
+        mid = ttk.Panedwindow(self, orient="vertical")
+        mid.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        plan_frame = ttk.Frame(mid)
+        mid.add(plan_frame, weight=3)
+        self.steps_list = tk.Listbox(plan_frame, font=("Consolas", 10),
+                                     activestyle="dotbox")
+        psb = ttk.Scrollbar(plan_frame, orient="vertical",
+                            command=self.steps_list.yview)
+        self.steps_list.configure(yscrollcommand=psb.set)
+        self.steps_list.pack(side="left", fill="both", expand=True)
+        psb.pack(side="left", fill="y")
+        self.out = self.output_pane(mid)
+        mid.add(self.out, weight=2)
+        self.steps = []        # [(description, fn or None)]
+        self.ctx = {}
+
+    # -- analysis (read-only)
+    def plan(self):
+        old = self.old_var.get().strip().lower()
+        new = self.new_var.get().strip().lower()
+        disp = self.disp_var.get().strip()
+        if not old or not new:
+            messagebox.showwarning("Merge", "Fill in old and new login")
+            return
+        if old.split("@")[-1] != new.split("@")[-1]:
+            messagebox.showwarning(
+                "Merge",
+                "Different domains - that is another scenario (migration "
+                "between organizations). Only the local part of the "
+                "address can be changed here.")
+            return
+
+        def work():
+            ctx = {"old": old, "new": new, "display": disp,
+                   "old_nick": old.split("@")[0],
+                   "new_nick": new.split("@")[0]}
+            ctx["u_old"] = core.scim_find_user(old)
+            ctx["u_dup"] = core.scim_find_user(new)
+            ctx["clash"] = core.catalog_find_email(new) if ctx["u_dup"] else []
+            stray = []
+            data = core.get("scim", "/v2/Users?startIndex=1&count=100")
+            for user in core.items_of(data, "Resources"):
+                if ctx["u_old"] and user.get("id") == ctx["u_old"]["id"]:
+                    continue
+                if any((e.get("value") or "").lower() == new
+                       for e in user.get("emails", [])):
+                    stray.append(user)
+            ctx["stray"] = stray
+            return ctx
+        run_bg(self.app, work, self._plan_done, "merge pre-checks")
+
+    def _plan_done(self, ctx, err):
+        if err or not ctx:
+            self.put(self.out, None, err or "empty response")
+            return
+        self.ctx = ctx
+        self.steps = []
+        lines = []
+        u_old, u_dup = ctx["u_old"], ctx["u_dup"]
+        if not u_old:
+            self.put(self.out, None,
+                     "SCIM: account %s not found - check the login, stop"
+                     % ctx["old"])
+            return
+        add = self._add_step
+        add("0. MANUAL: stop the SCIM sync service in admin UI "
+            "(otherwise the connector rolls the rename back)", None)
+        lines.append("old account: uid=%s" % u_old["id"])
+        if u_dup:
+            clash = [core.first(c, "id", "userId", default="?")
+                     for c in ctx["clash"]]
+            lines.append("!! duplicate %s exists: uid=%s; catalog has the "
+                         "address assigned to: %s"
+                         % (ctx["new"], u_dup["id"], clash))
+            if clash:
+                lines.append("!! mail of the duplicate cannot be "
+                             "\"merged\": copy via IMAP or keep it as a "
+                             "shared mailbox")
+            add("1. DELETE duplicate SCIM uid=%s (BEFORE renaming)"
+                % u_dup["id"], lambda: core.api(
+                    "scim", "DELETE", "/v2/Users/%s" % u_dup["id"],
+                    allow=(200, 204, 404)))
+        else:
+            lines.append("no duplicate - plain rename, step 1 skipped")
+        if ctx["stray"]:
+            for user in ctx["stray"]:
+                keep = [e for e in user.get("emails", [])
+                        if (e.get("value") or "").lower() != ctx["new"]]
+                lines.append("!! %s hangs in emails of foreign uid=%s"
+                             % (ctx["new"], user["id"]))
+                add("2. Clean emails of foreign uid=%s" % user["id"],
+                    lambda u=user["id"], k=keep: core.api(
+                        "scim", "PATCH", "/v2/Users/%s" % u,
+                        core.patch_ops([{"op": "replace", "path": "emails",
+                                         "value": k}])))
+        else:
+            lines.append("2. %s is not on any foreign account - ok" % ctx["new"])
+        add("3. SCIM replace userName: %s -> %s (uid=%s)"
+            % (ctx["old"], ctx["new"], u_old["id"]),
+            lambda: core.api("scim", "PATCH", "/v2/Users/%s" % u_old["id"],
+                             core.patch_ops([{"op": "replace",
+                                              "path": "userName",
+                                              "value": ctx["new"]}])))
+        add("4. SCIM replace emails array: %s -> %s"
+            % (ctx["old"], ctx["new"]), self._emails_fn)
+        add("5. v1 PATCH nickname=%s (deprecated api360: the nick lives "
+            "only there)" % ctx["new_nick"],
+            lambda: core.api(
+                "v1", "PATCH",
+                "/directory/v1/org/%s/users/%s" % (core.org(), u_old["id"]),
+                {"nickname": ctx["new_nick"]}))
+        body = {"default_email": ctx["new"]}
+        if ctx["display"]:
+            body["display_name"] = ctx["display"]
+        add("6. v2 PATCH default_email=%s%s"
+            % (ctx["new"],
+               (", display_name=%s" % ctx["display"]) if ctx["display"] else ""),
+            lambda: core.api(
+                "v2", "PATCH",
+                "/v1/directory/organizations/%s/users/%s"
+                % (core.org(), u_old["id"]), dict(body)))
+        add("7. POST alias %s (old address keeps receiving mail)"
+            % ctx["old_nick"],
+            lambda: core.api(
+                "v2", "POST",
+                "/v1/api360/directory/org/%s/users/%s/aliases"
+                % (core.org(), u_old["id"]), {"alias": ctx["old_nick"]}))
+        add("8. MANUAL: enable SCIM sync; then check the Audit tab "
+            "service=Synchronization - the connector should match uid=%s, "
+            "not create a new user" % u_old["id"], None)
+        self.steps_list.delete(0, "end")
+        for desc, fn in self.steps:
+            mark = "" if fn else "  [manual]"
+            self.steps_list.insert("end", desc + mark)
+        self.put(self.out, {"pre-checks": lines,
+                            "mode": "WRITE" if self.app.write_mode.get()
+                            else "read-only (steps 1-7 blocked)",
+                            "order": "critical; run steps one by one"})
+
+    def _add_step(self, desc, fn):
+        self.steps.append((desc, fn))
+
+    def _emails_fn(self):
+        uid = self.ctx["u_old"]["id"]
+        me = core.get("scim", "/v2/Users/%s" % uid) or {}
+        emails = [dict(e) for e in me.get("emails", [])]
+        for entry in emails:
+            if (entry.get("value") or "").lower() == self.ctx["old"]:
+                entry["value"], entry["primary"] = self.ctx["new"], True
+        return core.api("scim", "PATCH", "/v2/Users/%s" % uid,
+                        core.patch_ops([{"op": "replace", "path": "emails",
+                                         "value": emails}]))
+
+    def run_step(self):
+        sel = self.steps_list.curselection()
+        if not sel:
+            messagebox.showinfo("Merge", "First \"Build plan\", then pick "
+                                         "a step in the list")
+            return
+        idx = sel[0]
+        if idx >= len(self.steps):
+            return
+        desc, fn = self.steps[idx]
+        if fn is None:
+            messagebox.showinfo("Step runs manually", desc)
+            return
+        if not self.app.guard_write(desc, lambda: run_bg(
+                self.app, fn,
+                lambda d, e: self.put(self.out, d, e),
+                "step %d" % idx)):
+            return
 
 
 # ================================================================ DEPARTMENTS/GROUPS
