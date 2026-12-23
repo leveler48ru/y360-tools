@@ -203,28 +203,35 @@ def first(dct, *keys, default=""):
 
 # ---------------------------------------------------------------- mock data (canonical fictional "Romashka")
 MOCK_USERS = [
-    {"id": 101, "userName": "ivanovii@romashka.ru", "name": {"last": "Ivanov", "first": "Ivan"}, "displayName": "Ivanov Ivan", "defaultEmail": "ivanov@romashka.ru", "nickname": "ivanov", "departmentId": 10},
-    {"id": 102, "userName": "petrova@romashka.ru", "name": {"last": "Petrova", "first": "Anna"}, "displayName": "Petrova Anna", "defaultEmail": "petrova@romashka.ru", "nickname": "petrova", "emails": ["petrova@romashka.ru", "ivanovaim@romashka.ru"]},
-    {"id": 103, "userName": "dorohina@romashka.ru", "displayName": "Dorokhina Maria", "defaultEmail": "dorohina@romashka.ru", "nickname": "dorohina"},
-    {"id": 104, "userName": "kim@romashka.ru", "displayName": "Kim Sergey", "defaultEmail": "kim@romashka.ru", "nickname": "kim"},
+    {"id": 101, "userName": "starygin-gs@romashka.ru", "name": {"last": "Starygin", "first": "Gleb"}, "displayName": "Starygin Gleb", "defaultEmail": "starygin-gs@romashka.ru", "nickname": "starygin-gs", "departmentId": 10},
+    {"id": 102, "userName": "molotova-vi@romashka.ru", "name": {"last": "Molotova", "first": "Vera"}, "displayName": "Molotova Vera", "defaultEmail": "molotova-vi@romashka.ru", "nickname": "molotova-vi", "departmentId": 10},
+    {"id": 103, "userName": "sokolov-ai@romashka.ru", "name": {"last": "Sokolov", "first": "Artem"}, "displayName": "Sokolov Artem", "defaultEmail": "sokolov-ai@romashka.ru", "nickname": "sokolov-ai", "departmentId": 11},
+    {"id": 104, "userName": "petrovaim@romashka.ru", "name": {"last": "Petrova", "first": "Irina"}, "displayName": "Petrova Irina", "defaultEmail": "petrovaim@romashka.ru", "nickname": "petrovaim", "departmentId": 11, "emails": ["petrovaim@romashka.ru", "ivanovaim@romashka.ru"]},
+    {"id": 105, "userName": "gasanov-tr@romashka.ru", "name": {"last": "Gasanov", "first": "Timur"}, "displayName": "Gasanov Timur", "defaultEmail": "gasanov-tr@romashka.ru", "nickname": "gasanov-tr", "departmentId": 11},
+    {"id": 106, "userName": "sinitsyn-ps@romashka.ru", "name": {"last": "Sinitsyn", "first": "Pavel"}, "displayName": "Sinitsyn Pavel", "defaultEmail": "sinitsyn-ps@romashka.ru", "nickname": "sinitsyn-ps", "departmentId": 12},
+    {"id": 107, "userName": "dorohina-ol@romashka.ru", "name": {"last": "Dorokhina", "first": "Oksana"}, "displayName": "Dorokhina Oksana", "defaultEmail": "dorohina-ol@romashka.ru", "nickname": "dorohina-ol", "departmentId": 12},
+    {"id": 108, "userName": "kim-rv@romashka.ru", "name": {"last": "Kim", "first": "Ruslan"}, "displayName": "Kim Ruslan", "defaultEmail": "kim-rv@romashka.ru", "nickname": "kim-rv", "departmentId": 12},
+    {"id": 109, "userName": "rogova-vv@romashka.ru", "name": {"last": "Rogova", "first": "Zhanna"}, "displayName": "Rogova Zhanna", "defaultEmail": "rogova-vv@romashka.ru", "nickname": "rogova-vv", "departmentId": 13},
+    {"id": 110, "userName": "barsukov-al@romashka.ru", "name": {"last": "Barsukov", "first": "Artur"}, "displayName": "Barsukov Artur", "defaultEmail": "barsukov-al@romashka.ru", "nickname": "barsukov-al", "departmentId": 13},
 ]
-MOCK_DEPTS = [{"id": 10, "name": "Accounting", "headId": 101},
-              {"id": 11, "name": "Development", "headId": 102},
-              {"id": 12, "name": "HR", "headId": 103}]
-MOCK_GROUPS = [{"id": 501, "name": "all-romashka", "members": [101, 102, 103, 104]},
-               {"id": 502, "name": "dev", "members": [102]}]
+MOCK_DEPTS = [{"id": 10, "name": "Directors", "headId": 101},
+              {"id": 11, "name": "Sales", "headId": 103},
+              {"id": 12, "name": "Logistics", "headId": 106},
+              {"id": 13, "name": "Marketing", "headId": 109}]
+MOCK_GROUPS = [{"id": 501, "name": "all-romashka", "members": [101, 102, 103, 104, 105, 106, 107, 108, 109, 110]},
+               {"id": 502, "name": "sales", "members": [103, 104, 105]}]
 MOCK_DOMAINS = [{"id": "romashka.ru", "verified": True, "status": "verified",
                  "dkim": {"enabled": True, "selector": "s2026-example"}}]
-MOCK_ALIASES = {102: ["ivanovaim@romashka.ru"]}
+MOCK_ALIASES = {104: ["ivanovaim@romashka.ru"]}
 MOCK_AUDIT = [
-    {"timestamp": "2026-11-15T10:02:11Z", "service": "Synchronization",
+    {"timestamp": "2026-12-20T10:02:11Z", "service": "Synchronization",
      "action": "update_user", "actor": {"source": "Synchronization"},
-     "target": {"user": "petrova@romashka.ru"}},
-    {"timestamp": "2026-11-15T09:55:02Z", "service": "Directory",
-     "action": "create_user", "actor": {"user": "admin@romashka.ru"},
-     "target": {"user": "petrova@romashka.ru"}},
-    {"timestamp": "2026-11-14T18:31:00Z", "service": "Mail",
-     "action": "change_mail_routing", "actor": {"user": "admin@romashka.ru"},
+     "target": {"user": "petrovaim@romashka.ru"}},
+    {"timestamp": "2026-12-20T09:55:02Z", "service": "Directory",
+     "action": "create_user", "actor": {"user": "starygin-gs@romashka.ru"},
+     "target": {"user": "barsukov-al@romashka.ru"}},
+    {"timestamp": "2026-12-19T18:31:00Z", "service": "Mail",
+     "action": "change_mail_routing", "actor": {"user": "starygin-gs@romashka.ru"},
      "target": {"domain": "romashka.ru"}},
 ]
 MOCK_SETTINGS = {"mail-settings": {"domain": "romashka.ru",
@@ -1104,7 +1111,7 @@ def selftest_lines():
         out.append("mock scim list: %d" % len(users))
         card = get("v2", "/v1/directory/organizations/X/users/101")
         out.append("mock v2 card: ok")
-        al = get("v2", "/v1/api360/directory/org/X/users/102/aliases")
+        al = get("v2", "/v1/api360/directory/org/X/users/104/aliases")
         out.append("mock aliases: %s" % items_of(al, "aliases"))
         guard = write_guard("read-only selftest", lambda: None)
         out.append("read-only guard: %s" % ("OK" if "read-only" in guard else "FAIL"))
