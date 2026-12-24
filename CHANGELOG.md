@@ -27,6 +27,9 @@ All notable changes to y360-tools. Versions are stamped in `APP`
   queried only on zero local hits.
 
 ### Docs
+- **File → Configuration (masks) and Session call log appeared to do
+  nothing**: they wrote into the Utilities tab's pane while that tab was
+  not selected. Both now raise the Utilities tab first.
 - README: step-by-step instructions for obtaining OAuth tokens (app
   accesses table, implicit and device-code flows, scope-freeze caveat,
   verification requests) and the SCIM connector token.

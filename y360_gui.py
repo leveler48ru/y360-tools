@@ -993,7 +993,16 @@ class UtilTab(Tab):
         self.out = self.output_pane(self, height=28)
         self.out.pack(fill="both", expand=True, padx=6, pady=6)
 
+    def _reveal(self):
+        # menu items call us from any tab: switch to Utilities first,
+        # otherwise the output pane is hidden and the click looks dead
+        try:
+            self.app.nb.select(self)
+        except Exception:
+            pass
+
     def show_config(self, _=None):
+        self._reveal()
         lines = ["Configuration (token values are not shown):", ""]
         for key in core.REQUIRED + core.OPTIONAL:
             lines.append("  %-22s = %s" % (key, core.mask(core.ENV.get(key,
@@ -1007,6 +1016,7 @@ class UtilTab(Tab):
         self._put_lines(lines)
 
     def show_log(self):
+        self._reveal()
         lines = ["Session call log (%d):" % len(core.LOG), ""]
         lines += ["  %s  %s" % row for row in core.LOG[-200:]]
         self._put_lines(lines)
