@@ -3,6 +3,34 @@
 All notable changes to y360-tools. Versions are stamped in `APP`
 (`y360_tui.py`).
 
+## [1.3] - 2026-12-24
+
+### Fixed
+- **Statistics button now reports the selected user.** The API silently
+  ignores `user_id=`/`ids=`/`nickname=` filters on `/users/statistics`.
+  Its pagination cursor (`iteration_key`) is base64 JSON carrying
+  `user_id`, so `fetch_user_stats()` forges a cursor at the wanted id
+  and pages forward with a client-side id check (~1.5 s per user).
+  No selection still means "everyone".
+- **Ctrl+C/V/A/X and mouse selection on Windows.** Root cause: output
+  panes were `state="disabled"`; on Windows a disabled Text refuses
+  focus (`focus_get()` returns None), so no binding or mouse drag ever
+  reached it. Panes stay normal now (only the code writes them); Text
+  also got Ctrl+V/Ctrl+X bindings.
+- **Per-user statistics window** now derives from the requested `days`
+  instead of a hardcoded 8; `org_stats_view` keeps a 7-day window.
+
+### Changed
+- User card and statistics render as human-readable RU tables
+  (dd.mm.yyyy dates), not JSON dumps.
+- Search on the users tab filters the loaded tree locally; the API is
+  queried only on zero local hits.
+
+### Docs
+- README: step-by-step instructions for obtaining OAuth tokens (app
+  accesses table, implicit and device-code flows, scope-freeze caveat,
+  verification requests) and the SCIM connector token.
+
 ## [1.2] - 2026-12-23
 
 ### Added

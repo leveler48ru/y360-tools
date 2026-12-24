@@ -25,6 +25,7 @@ Modes:
 Controls: arrows / j k, digits 1-9 for quick selection, Enter to open,
 Backspace or x to go back, q to quit.
 """
+import base64
 import json
 import os
 import sys
@@ -33,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APP = "y360-tui 1.2 (23.12.2026)"
+APP = "y360-tui 1.3 (24.12.2026)"
 REQUIRED = ["Y360_ORG_ID", "Y360_OAUTH_TOKEN", "Y360_SCIM_TOKEN",
             "Y360_SCIM_DOMAIN_ID"]
 OPTIONAL = ["Y360_V1_TOKEN", "Y360_V2_TOKEN", "Y360_TIMEOUT"]
@@ -282,8 +283,14 @@ def mock_response(kind, method, path, body):
         return {"events": MOCK_AUDIT}
     if "statistics" in p:
         if "users/statistics" in p:
-            return {"userCounter": len(MOCK_USERS),
-                    "mailAliasCounter": sum(len(v) for v in MOCK_ALIASES.values())}
+            return {"items": [{"date": "2026-12-20", "user_id": u["id"],
+                               "nickname": u["nickname"],
+                               "mail_sent_letters_count": 3,
+                               "mail_received_letters_count": 7,
+                               "disk_uploaded_files_count": 1,
+                               "telemost_calls_count": 0,
+                               "user_last_activity_date": "2026-12-20"}
+                              for u in MOCK_USERS]}
         return {"data": [{"date": "2026-12-20", "users_count": len(MOCK_USERS),
                          "active_users_count": len(MOCK_USERS) - 1,
                          "blocked_users_count": 0, "administrators_count": 1}]}
@@ -349,7 +356,38 @@ def term_size():
         return 80, 24
 
 
+def enable_ansi():
+    """Windows: turn on VT processing so ANSI escapes render (no-op elsewhere)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
 def read_key():
+    if os.name == "nt":
+        import msvcrt
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):  # extended keys: arrows/home/end
+            ch2 = msvcrt.getwch()
+            return {"H": "up", "P": "down", "K": "left", "M": "right",
+                    "G": "home", "O": "end"}.get(ch2, "esc")
+        if ch == ESC:
+            return "esc"
+        if ch in ("\r", "\n"):
+            return "enter"
+        if ch == "\x08":
+            return "backspace"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        return ch
     import tty
     import termios
     fd = sys.stdin.fileno()
@@ -505,24 +543,233 @@ def org_summary():
 
 
 # ---------------------------------------------------------------- 1. Users
+def fetch_aliases(uid):
+    """There is no GET on the aliases endpoint (HTTP 405; only POST/DELETE).
+    Aliases are readable in the v1 user-detail response on api360."""
+    data = get("v1", "/directory/v1/org/%s/users/%s" % (org(), uid))
+    return (data or {}).get("aliases") or []
+
+
+# ---------------------------------------------------------------- human-readable renderers
+def _fmt_date(v):
+    s = str(v or "")[:10]
+    if len(s) == 10 and s[4:5] == "-" and s[7:8] == "-":
+        return "%s.%s.%s" % (s[8:10], s[5:7], s[0:4])
+    return s or "\u2014"
+
+
+def _fmt_ts(v):
+    s = str(v or "")
+    if "T" in s:
+        d, t = s.split("T", 1)
+        return "%s %s" % (_fmt_date(d), t[:5])
+    return s or "\u2014"
+
+
+def _yes_no(v):
+    return "\u0434\u0430" if v else "\u043d\u0435\u0442"
+
+
+CARD_LABELS = [
+    ("\u041b\u043e\u0433\u0438\u043d", ("nickname",)),
+    ("\u041f\u043e\u0447\u0442\u0430", ("email", "defaultEmail", "userName")),
+    ("UID", ("id", "userId")),
+    ("\u041f\u043e\u0434\u0440\u0430\u0437\u0434\u0435\u043b\u0435\u043d\u0438\u0435", ("departmentId", "department_id")),
+    ("\u0414\u043e\u043b\u0436\u043d\u043e\u0441\u0442\u044c", ("position",)),
+    ("\u0421\u0442\u0430\u0442\u0443\u0441", ("__status",)),
+    ("\u0420\u043e\u043b\u0438", ("__roles",)),
+    ("\u041f\u043e\u043b / \u044f\u0437\u044b\u043a", ("__misc",)),
+    ("\u0414\u0430\u0442\u0430 \u0440\u043e\u0436\u0434\u0435\u043d\u0438\u044f", ("birthday",)),
+    ("\u041e \u0441\u0435\u0431\u0435", ("about",)),
+    ("\u0421\u043e\u0437\u0434\u0430\u043d", ("created", "createdAt", "created_at")),
+    ("\u041e\u0431\u043d\u043e\u0432\u043b\u0451\u043d", ("updated", "updatedAt", "updated_at")),
+]
+
+GENDER_RU = {"male": "\u043c\u0443\u0436\u0441\u043a\u043e\u0439", "female": "\u0436\u0435\u043d\u0441\u043a\u0438\u0439"}
+
+
 def user_card(uid, src="v2"):
     lines = []
     try:
         if src == "scim":
             data = get("scim", "/v2/Users/%s" % uid)
         else:
-            data = get("v2", "/v1/directory/organizations/%s/users/%s" % (org(), uid))
-        lines = kv_lines(data or {}, limit=40)
+            # v2 GET /users/{id} does not exist (405, it is PATCH-only);
+            # v1 detail is the working read path and carries aliases inline.
+            data = get("v1", "/directory/v1/org/%s/users/%s" % (org(), uid))
+        lines = card_lines(data or {})
     except ApiError as err:
         lines = ["error: %s" % err]
     try:
-        al = get("v2", "/v1/api360/directory/org/%s/users/%s/aliases" % (org(), uid))
+        vals = fetch_aliases(uid)
         lines.append("")
-        vals = items_of(al, "aliases", "items") or []
-        lines.append("Aliases: " + (", ".join(str(v) for v in vals) if vals
-                                   else "none"))
+        lines.append("\u0410\u043b\u0438\u0430\u0441\u044b: " +
+                     (", ".join(str(v) for v in vals) if vals
+                      else "\u043d\u0435\u0442"))
     except ApiError as err:
-        lines.append("aliases: unavailable (%s)" % str(err)[:60])
+        lines.append("\u0430\u043b\u0438\u0430\u0441\u044b: \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u044b (%s)" % str(err)[:60])
+    return lines
+
+
+def card_lines(d):
+    """Render a v1 user object as a readable Russian card."""
+    out = []
+    name = cell(d, "displayName", "name", "display_name")
+    out.append("\u2550" * 46)
+    out.append("  %s" % (name or "\u0411\u0435\u0437 \u0438\u043c\u0435\u043d\u0438"))
+    out.append("\u2550" * 46)
+    computed = {
+        "__status": ("\u0430\u043a\u0442\u0438\u0432\u0435\u043d" if d.get("isEnabled")
+                     else "\u0437\u0430\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u043d") +
+                    (", \u0443\u0432\u043e\u043b\u0435\u043d" if d.get("isDismissed") else ""),
+        "__roles": ", ".join(filter(None, [
+            "\u0430\u0434\u043c\u0438\u043d" if d.get("isAdmin") else "",
+            "\u043c\u0435\u043d\u0435\u0434\u0436\u0435\u0440" if d.get("isManager") else "",
+            "\u0440\u043e\u0431\u043e\u0442" if d.get("isRobot") else ""])) or "\u043e\u0431\u044b\u0447\u043d\u044b\u0439 \u0441\u043e\u0442\u0440\u0443\u0434\u043d\u0438\u043a",
+        "__misc": "%s / %s / %s" % (
+            GENDER_RU.get(d.get("gender"), d.get("gender") or "\u2014"),
+            d.get("language") or "\u2014",
+            d.get("timezone") or "\u2014"),
+    }
+    used = set()
+    for label, keys in CARD_LABELS:
+        val = computed.get(keys[0]) if keys[0] in computed else first(d, *keys, default="")
+        if keys[0] not in computed:
+            if keys[0] in ("created", "createdAt", "created_at",
+                           "updated", "updatedAt", "updated_at") and val:
+                val = _fmt_ts(val)
+            elif keys[0] == "birthday" and val:
+                val = _fmt_date(val)
+        for k in keys:
+            used.add(k)
+        if val in ("", None, "\u2014"):
+            continue
+        out.append("  %-20s %s" % (label + ":", val))
+    contacts = d.get("contacts") or []
+    if isinstance(contacts, list) and contacts:
+        out.append("  %-20s" % "\u041a\u043e\u043d\u0442\u0430\u043a\u0442\u044b:")
+        for c in contacts[:12]:
+            if isinstance(c, dict):
+                tag = "" if c.get("main") else (" (\u0430\u043b\u0438\u0430\u0441)" if c.get("alias") else "")
+                out.append("      %-12s %s%s" % (c.get("type", "?"),
+                                                 c.get("value", ""), tag))
+        used.add("contacts")
+    groups = d.get("groups") or []
+    if groups:
+        out.append("  %-20s %s" % ("\u0413\u0440\u0443\u043f\u043f\u044b:",
+                                   ", ".join(str(g) for g in groups[:20]) +
+                                   (" \u2026" if len(groups) > 20 else "")))
+        used.add("groups")
+    aliases = d.get("aliases") or []
+    if aliases:
+        used.add("aliases")
+    skip = used | {"displayName", "name", "avatarId", "avatar_id",
+                   "isAgreementAccepted", "isEnabledUpdatedAt",
+                   "externalId", "isRobot", "isAdmin", "isManager",
+                   "isDismissed", "isEnabled", "gender", "language",
+                   "timezone", "position", "departmentId", "department_id",
+                   "birthday", "about"}
+    rest = [(k, v) for k, v in d.items() if k not in skip
+            and v not in ("", None, [], {}, False)]
+    if rest:
+        out.append("  \u2014 \u2014 \u2014")
+        for k, v in rest[:12]:
+            out.append("  %-20s %s" % (k + ":", str(v)[:60]))
+    return out
+
+
+def fetch_user_stats(uid, days=7):
+    """Statistics rows for one user. The API has no user filter (user_id=
+    is silently ignored), but its iteration cursor is base64 JSON that
+    carries user_id, so we can seek straight to the wanted user and then
+    page forward while ids stay <= target."""
+    end = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    start = time.strftime("%Y-%m-%d",
+                          time.gmtime(time.time() - max(1, days) * 86400))
+    want = str(uid).strip()
+    base = "/v1/directory/organizations/%s/users/statistics" % org()
+
+    def call(key=None):
+        params = {"start_date": start, "end_date": end, "limit": 1000}
+        if key:
+            params["iteration_key"] = key
+        return get("v2", base + "?" + urllib.parse.urlencode(params))
+
+    def rid(r):
+        return str(first(r, "user_id", "userId", default=""))
+
+    rows, keys = [], []
+    try:
+        blob = json.dumps({"date": start, "end_date": end, "start_date": start,
+                           "user_id": int(want)}, separators=(",", ":"))
+        keys.append(base64.b64encode(blob.encode()).decode())
+    except ValueError:
+        pass
+    keys.append(None)  # fallback: scan from the beginning
+    for key in keys:
+        try:
+            data = call(key)
+        except ApiError:
+            continue
+        for _page in range(80):
+            page = items_of(data, "items", "users") or []
+            if not page:
+                return rows
+            rows += [r for r in page if rid(r) == want]
+            ids = [rid(r) for r in page if rid(r).isdigit()]
+            if ids and want.isdigit() and min(int(x) for x in ids) > int(want):
+                return rows
+            nxt = first(data, "iteration_key", "nextPageToken", default="")
+            if not nxt:
+                return rows
+            try:
+                data = call(nxt)
+            except ApiError:
+                return rows
+    return rows
+
+
+def user_stats_lines(data, uid=None, days=7):
+    rows = items_of(data or {}, "items", "users") or []
+    if uid:
+        try:
+            want = int(uid)
+        except (TypeError, ValueError):
+            want = None
+        if want is not None:
+            rows = [r for r in rows
+                    if str(first(r, "user_id", "userId", default="")) == str(want)]
+    who = ("\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f %s" % uid
+           if uid else "\u043f\u043e \u0432\u0441\u0435\u043c \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044f\u043c")
+    lines = ["\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043a\u0430 %s: %d \u0441\u0442\u0440\u043e\u043a" % (who, len(rows))]
+    if uid and not rows:
+        lines.append("\u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445 \u0437\u0430 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0435 %d \u0434\u043d\u0435\u0439" % days)
+    lines.append("")
+    for r in rows[:100]:
+        who = cell(r, "nickname") or cell(r, "name") or cell(r, "user_id", "userId")
+        lines.append("%s  %-18s \u043f\u043e\u0447\u0442\u0430 %s\u2191/%s\u2193  \u0434\u0438\u0441\u043a \u2191%s \u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442 %s  \u0430\u043a\u0442. %s" % (
+            _fmt_date(first(r, "date")), str(who)[:18],
+            first(r, "mail_sent_letters_count", default=0),
+            first(r, "mail_received_letters_count", default=0),
+            first(r, "disk_uploaded_files_count", default=0),
+            first(r, "telemost_calls_count", default=0),
+            _fmt_date(first(r, "user_last_activity_date"))))
+    if len(rows) > 100:
+        lines.append("\u2026 \u0435\u0449\u0451 %d" % (len(rows) - 100))
+    return lines
+
+
+def org_stats_lines(data):
+    rows = items_of(data or {}, "data", "items") or []
+    lines = ["\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043a\u0430 \u043e\u0440\u0433\u0430\u043d\u0438\u0437\u0430\u0446\u0438\u0438: %d \u0434\u043d\u0435\u0439" % len(rows)]
+    lines.append("")
+    for r in rows:
+        lines.append("%s  \u0432\u0441\u0435\u0433\u043e %s  \u0430\u043a\u0442\u0438\u0432\u043d\u044b\u0445 %s  \u0437\u0430\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0445 %s  \u043f\u0438\u0441\u0435\u043c \u0432\u0441\u0435\u0433\u043e %s" % (
+            _fmt_date(first(r, "date")),
+            first(r, "users_count", default="?"),
+            first(r, "active_users_count", default="?"),
+            first(r, "blocked_users_count", default="?"),
+            first(r, "mail_letters_count", default="?")))
     return lines
 
 
@@ -602,11 +849,24 @@ def user_by_id():
 
 
 def users_stats():
+    end = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+    uid = ask_line("user_id (empty = everyone, last 7 days):")
     try:
-        data = get("v2", "/v1/directory/organizations/%s/users/statistics" % org())
-        show_paged("user statistics", kv_lines(data or {}, 40))
+        if uid:
+            rows = fetch_user_stats(uid)
+            show_paged("user statistics uid=%s" % uid,
+                       user_stats_lines({"items": rows}, uid=uid))
+            return
+        data = get("v2", "/v1/directory/organizations/%s/users/statistics"
+                   "?start_date=%s&end_date=%s" % (org(), start, end))
+        show_paged("user statistics %s..%s" % (start, end),
+                   user_stats_lines(data))
     except ApiError as err:
-        show_paged("user statistics", ["error: %s" % err])
+        show_paged("user statistics", ["error: %s" % err,
+                     "note: requires OAuth scope ya360_data:read_reports; "
+                     "on 403 reissue the token with that access enabled "
+                     "(dates must be past days, today is unavailable)."])
 
 
 def scim_list():
@@ -935,12 +1195,10 @@ def aliases_menu():
     if not uid:
         return
     uid = uid.strip()
-    base = "/v1/api360/directory/org/%s/users/%s/aliases" % (org(), uid)
     try:
-        data = get("v2", base)
+        rows = fetch_aliases(uid)
     except ApiError as err:
         return show_paged("aliases %s" % uid, ["error: %s" % err])
-    rows = items_of(data, "aliases", "items")
     lines = ["aliases user_id=%s: %d" % (uid, len(rows))] + [str(r) for r in rows]
     lines.append("")
     lines.append("Next: a — add alias | d — delete (only with --write)")
@@ -1006,7 +1264,7 @@ def audit_events(service=None):
 def org_stats_view():
     # API requires dates in the past ("cannot retrieve data for today")
     end = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
-    start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 8 * 86400))
+    start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
     try:
         data = get("v2", "/v1/directory/organizations/%s/statistics?%s"
                    % (org(), urllib.parse.urlencode(
@@ -1243,6 +1501,7 @@ def main():
         if missing:
             sys.exit("variables not set (put .env next to the script): "
                      + ", ".join(missing))
+    enable_ansi()
     while True:
         act = menu("Yandex 360 — %s%s" % ("MOCK" if MOCK else "ORG %s" % org(),
                                           " | WRITE" if WRITE else ""),

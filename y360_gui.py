@@ -78,7 +78,111 @@ class App:
                            (self.tab_util, "Utilities")):
             self.nb.add(tab, text=title)
         core.WRITE = False
+        self.setup_clipboard()
         self.poll()
+
+    def setup_clipboard(self):
+        """Windows-style Ctrl+A/C/V/X: ttk widgets on Linux Tk lack them."""
+        root = self.root
+
+        def do_copy(w):
+            try:
+                sel = w.selection_get()
+            except Exception:
+                sel = ""
+            if sel:
+                root.clipboard_clear()
+                root.clipboard_append(sel)
+            return "break"
+
+        def do_paste(w):
+            try:
+                chunk = root.clipboard_get()
+            except Exception:
+                return "break"
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+                w.insert("insert", chunk)
+            except Exception:
+                pass
+            return "break"
+
+        def do_cut(w):
+            do_copy(w)
+            try:
+                if w.selection_present():
+                    w.delete("sel.first", "sel.last")
+            except Exception:
+                pass
+            return "break"
+
+        def sel_all_entry(w):
+            try:
+                w.select_range(0, "end")
+                w.icursor("end")
+            except Exception:
+                pass
+            return "break"
+
+        for cls in ("TEntry", "Entry", "TCombobox"):
+            root.bind_class(cls, "<Control-a>", lambda e: sel_all_entry(e.widget))
+            root.bind_class(cls, "<Control-A>", lambda e: sel_all_entry(e.widget))
+            root.bind_class(cls, "<Control-c>", lambda e: do_copy(e.widget))
+            root.bind_class(cls, "<Control-C>", lambda e: do_copy(e.widget))
+            root.bind_class(cls, "<Control-v>", lambda e: do_paste(e.widget))
+            root.bind_class(cls, "<Control-V>", lambda e: do_paste(e.widget))
+            root.bind_class(cls, "<Control-x>", lambda e: do_cut(e.widget))
+            root.bind_class(cls, "<Control-X>", lambda e: do_cut(e.widget))
+
+        def sel_all_text(w):
+            try:
+                w.tag_add("sel", "1.0", "end-1c")
+                w.mark_set("insert", "end-1c")
+            except Exception:
+                pass
+            return "break"
+
+        def copy_text(w):
+            sel = w.tag_ranges("sel")
+            chunk = w.get(*sel) if sel else w.get("1.0", "end-1c")
+            if chunk:
+                root.clipboard_clear()
+                root.clipboard_append(chunk)
+                self.status("copied %d chars" % len(chunk))
+            return "break"
+
+        root.bind_class("Text", "<Control-a>", lambda e: sel_all_text(e.widget))
+        root.bind_class("Text", "<Control-A>", lambda e: sel_all_text(e.widget))
+        root.bind_class("Text", "<Control-c>", lambda e: copy_text(e.widget))
+        root.bind_class("Text", "<Control-C>", lambda e: copy_text(e.widget))
+
+        def paste_text(w):
+            try:
+                chunk = root.clipboard_get()
+            except Exception:
+                return "break"
+            try:
+                if w.tag_ranges("sel"):
+                    w.delete("sel.first", "sel.last")
+                w.insert("insert", chunk)
+            except Exception:
+                pass
+            return "break"
+
+        def cut_text(w):
+            copy_text(w)
+            try:
+                if w.tag_ranges("sel"):
+                    w.delete("sel.first", "sel.last")
+            except Exception:
+                pass
+            return "break"
+
+        root.bind_class("Text", "<Control-v>", lambda e: paste_text(e.widget))
+        root.bind_class("Text", "<Control-V>", lambda e: paste_text(e.widget))
+        root.bind_class("Text", "<Control-x>", lambda e: cut_text(e.widget))
+        root.bind_class("Text", "<Control-X>", lambda e: cut_text(e.widget))
 
     # -- menu/status
     def build_menu(self):
@@ -201,13 +305,22 @@ class Tab(ttk.Frame):
         super().__init__(app.nb)
         self.app = app
 
+    def _put_text(self, text, err=None):
+        self.out.delete("1.0", "end")
+        self.out.insert("end", ("ERROR: %s\n" % err) if err else (text or ""))
+
+    def _put_lines(self, lines):
+        self._put_text("\n".join(lines) + "\n")
+
     def output_pane(self, master, height=18):
-        txt = tk.Text(master, wrap="word", height=height, font=("Consolas", 10))
+        # never state="disabled": on Windows a disabled Text refuses focus,
+        # so mouse selection and Ctrl+C/V/X silently die there
+        txt = tk.Text(master, wrap="word", height=height, font=("Consolas", 10),
+                      background="#f6f6f6")
         txt.pack(fill="both", expand=True)
         return txt
 
     def put(self, txt, data, err=None):
-        txt.config(state="normal")
         txt.delete("1.0", "end")
         if err:
             txt.insert("end", "ERROR: %s\n" % err)
@@ -215,7 +328,6 @@ class Tab(ttk.Frame):
             txt.insert("end", "(empty response)\n")
         else:
             txt.insert("end", jdump(data) + "\n")
-        txt.config(state="disabled")
 
 
 def run_bg(app, fn, done, what):
@@ -275,6 +387,7 @@ class UsersTab(Tab):
         self.out = self.output_pane(mid)
         mid.add(self.out, weight=2)
         self.uid = None
+        self.all_users = []
 
     def on_select(self, _event=None):
         sel = self.tree.selection()
@@ -282,32 +395,54 @@ class UsersTab(Tab):
 
     def refresh(self):
         def done(data, err):
-            self.tree.delete(*self.tree.get_children())
             if err:
                 self.put(self.out, None, err)
                 return
-            users = data or []
-            for u in users:
-                self.tree.insert("", "end", values=(
-                    core.first(u, "id", "userId", default="?"),
-                    core.first(u, "userName", "login", "email", default=""),
-                    core.first(u, "displayName", "name", default="")))
-            self.app.status("users: %d" % len(users))
-            self.put(self.out, {"loaded": len(users),
+            self.all_users = data or []
+            self._populate(self.all_users)
+            self.put(self.out, {"loaded": len(self.all_users),
                                 "hint": "double click — v2 card"})
         run_bg(self.app, core.fetch_users_v2, done, "v2 user list")
+
+    def _populate(self, users):
+        self.tree.delete(*self.tree.get_children())
+        for u in users:
+            self.tree.insert("", "end", values=(
+                core.first(u, "id", "userId", default="?"),
+                core.first(u, "userName", "login", "email", default=""),
+                core.first(u, "displayName", "name", default="")))
+        self.app.status("users: %d" % len(users))
 
     def search(self):
         needle = self.search_var.get().strip()
         if not needle:
+            self._populate(self.all_users)
+            self.put(self.out, {"hint": "empty box — full list restored"})
+            return
+        low = needle.lower()
+        local = [u for u in self.all_users
+                 if low in " ".join(
+                     str(core.first(u, k, default="") or "")
+                     for k in ("userName", "login", "email", "nickname",
+                               "displayName", "name",
+                               "defaultEmail", "default_email"
+                           )).lower()]
+        if local:
+            self._populate(local)
+            self.put(self.out, {"search": "%s — %d in list" % (needle, len(local))})
             return
         params = ({"nickname": needle} if "@" not in needle
                   else {"email": needle})
-        path = "/directory/v1/org/%s/users?%s" % (
-            core.org(), urllib.parse.urlencode(params))
 
-        self.app.call("v1", "GET", path, done=lambda d, e: self.put(
-            self.out, d, e), what="search v1 %s" % needle)
+        def work():
+            path = "/v1/directory/organizations/%s/users?%s" % (
+                core.org(), urllib.parse.urlencode(params))
+            data = core.get("v2", path)
+            return core.items_of(data, "items", "users")
+        run_bg(self.app, work,
+               lambda rows, err: (self._populate(rows or []) if not err
+                                  else self.put(self.out, None, err)),
+               "search %s" % needle)
 
     def _uid_or_ask(self):
         if self.uid:
@@ -328,28 +463,40 @@ class UsersTab(Tab):
                lambda d, e: self._put_text(d, e),
                "card %s %s" % (src, uid))
 
-    def _put_text(self, text, err):
-        self.out.config(state="normal")
-        self.out.delete("1.0", "end")
-        self.out.insert("end", ("ERROR: %s\n" % err) if err else (text or ""))
-        self.out.config(state="disabled")
-
     def aliases(self):
         uid = self._uid_or_ask()
         if not uid:
             return
-        self.app.call(
-            "v2", "GET",
-            "/v1/api360/directory/org/%s/users/%s/aliases" % (core.org(), uid),
-            done=lambda d, e: self.put(self.out, d, e),
-            what="aliases %s" % uid)
+
+        def work():
+            try:
+                rows = core.fetch_aliases(uid)
+                return "\n".join("%s" % a for a in rows) or "none"
+            except core.ApiError as err:
+                raise err
+        run_bg(self.app, work,
+               lambda d, e: self._put_text(d, e),
+               "aliases %s" % uid)
 
     def stats(self):
-        self.app.call(
-            "v2", "GET",
-            "/v1/directory/organizations/%s/users/statistics" % core.org(),
-            done=lambda d, e: self.put(self.out, d, e),
-            what="user statistics")
+        uid = self.uid  # selected tree row; empty = everyone
+
+        def work():
+            if uid:
+                rows = core.fetch_user_stats(uid)
+                return "\n".join(core.user_stats_lines({"items": rows},
+                                                       uid=uid))
+            start = time.strftime("%Y-%m-%d",
+                                  time.gmtime(time.time() - 8 * 86400))
+            end = time.strftime("%Y-%m-%d",
+                                time.gmtime(time.time() - 86400))
+            data = core.get("v2", "/v1/directory/organizations/%s/users/"
+                                  "statistics?start_date=%s&end_date=%s"
+                            % (core.org(), start, end))
+            return "\n".join(core.user_stats_lines(data, days=8))
+        run_bg(self.app, work, self._put_text,
+               "statistics %s" % ("uid=" + uid if uid else "all (select a "
+                                  "row for a personal report)"))
 
 
 # ================================================================ MERGE
@@ -741,6 +888,8 @@ class AuditTab(Tab):
             side="left")
         ttk.Button(top, text="Organization statistics",
                    command=self.stats).pack(side="left", padx=14)
+        self.out = self.output_pane(self, height=10)
+        self.out.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         cols = ("ts", "service", "actor", "action")
         self.tree = ttk.Treeview(self, columns=cols, show="headings")
         for cid, title, w in (("ts", "time", 150), ("service", "service", 120),
@@ -813,8 +962,9 @@ class AuditTab(Tab):
                     time.strftime("%Y-%m-%d", time.gmtime(now - 8 * 86400)),
                     time.strftime("%Y-%m-%d", time.gmtime(now - 86400))))
         self.app.call("v2", "GET", path,
-                      done=lambda d, e: messagebox.showinfo(
-                          "Statistics", jdump(d) if not e else "ERROR: %s" % e),
+                      done=lambda d, e: self._put_lines(
+                          core.org_stats_lines(d)) if not e else
+                      self._put_lines(["ERROR: %s" % e]),
                       what="organization statistics")
 
 
@@ -874,12 +1024,6 @@ class UtilTab(Tab):
         self.app.call(self.kind.get(), "GET", path,
                       done=lambda d, e: self.put(self.out, d, e),
                       what="raw %s %s" % (self.kind.get(), path))
-
-    def _put_lines(self, lines):
-        self.out.config(state="normal")
-        self.out.delete("1.0", "end")
-        self.out.insert("end", "\n".join(lines) + "\n")
-        self.out.config(state="disabled")
 
 
 # ================================================================ main
